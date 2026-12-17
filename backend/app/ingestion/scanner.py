@@ -77,7 +77,7 @@ def classify_file(extension: str) -> str:
     return "other"
 
 
-def scan_repository(root: Path) -> RepositoryInfo:
+def scan_repository(root: Path) -> tuple[RepositoryInfo, dict]:
     """Scan a repository and return validated repository information."""
 
     root = root.resolve()
