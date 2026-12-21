@@ -1,7 +1,7 @@
-
 from app.intelligence.parsers.cpp_parser import CppParser
 
-source = """
+
+SOURCE = """
 namespace Engine {
 
 class Renderer {
@@ -19,16 +19,19 @@ private:
 }
 """
 
-parser = CppParser()
 
-# Parse source code
-tree = parser.parse_source(source)  # We'll add this method below.
+def main():
+    parser = CppParser()
+    syntax_tree = parser.parse_source(SOURCE)
 
-# Extract symbols using the parser
-symbols = parser.extract_symbols(
-    tree,
-    "test.cpp"
-)
+    symbols = parser.extract_symbols(
+        syntax_tree,
+        "test.cpp",
+    )
 
-for symbol in symbols:
-    print(symbol.model_dump())
+    for symbol in symbols:
+        print(symbol.model_dump())
+
+
+if __name__ == "__main__":
+    main()
