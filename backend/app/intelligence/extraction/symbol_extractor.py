@@ -1,261 +1,210 @@
-
 from tree_sitter import Node
 
 from app.intelligence.models.symbol import Symbol
 
 
 class SymbolExtractor:
+    """Extract C++ declarations into RepoMind's language-neutral Symbol model."""
 
     def extract(self, root_node: Node, file_path: str = "") -> list[Symbol]:
-        symbols = []
+        symbols: list[Symbol] = []
 
-        # --------------------------------------------------
-        # Helper: Get source text from a Tree-sitter node
-        # --------------------------------------------------
-        def get_text(node):
-            return node.text.decode("utf-8")
+        def text(node: Node | None) -> str | None:
+            return node.text.decode("utf-8") if node is not None else None
 
-        # --------------------------------------------------
-        # Helper: Find function_declarator recursively
-        # --------------------------------------------------
-        def find_function_declarator(node):
+        def find_function_declarator(node: Node | None) -> Node | None:
             if node is None:
                 return None
-
             if node.type == "function_declarator":
                 return node
-
             for child in node.named_children:
-                result = find_function_declarator(child)
-
-                if result:
-                    return result
-
+                found = find_function_declarator(child)
+                if found is not None:
+                    return found
             return None
 
-        # --------------------------------------------------
-        # Helper: Extract function name
-        # --------------------------------------------------
-        def get_function_name(node):
+        def declarator_name(node: Node | None) -> str | None:
+            """Find the declared identifier through pointer/reference/array wrappers."""
             if node is None:
                 return None
-
             if node.type in {
-                "identifier",
-                "field_identifier",
-                "qualified_identifier",
-                "destructor_name",
-                "operator_name",
+                "identifier", "field_identifier", "qualified_identifier",
+                "operator_name", "destructor_name",
             }:
-                return get_text(node)
+                return text(node)
 
-            declarator = node.child_by_field_name("declarator")
+            inner = node.child_by_field_name("declarator")
+            if inner is not None:
+                found = declarator_name(inner)
+                if found:
+                    return found
 
-            if declarator:
-                result = get_function_name(declarator)
-
-                if result:
-                    return result
-
+            # Some grammar forms (notably qualified/operator declarators)
+            # do not expose a declarator field, so inspect named children.
             for child in node.named_children:
-                result = get_function_name(child)
-
-                if result:
-                    return result
-
+                found = declarator_name(child)
+                if found:
+                    return found
             return None
 
-        # --------------------------------------------------
-        # Helper: Extract function parameters
-        # --------------------------------------------------
-        def get_parameters(function_declarator):
-            parameters = []
-
-            parameter_list = function_declarator.child_by_field_name(
-                "parameters"
-            )
-
+        def function_parameters(function_node: Node) -> list[str]:
+            parameter_list = function_node.child_by_field_name("parameters")
             if parameter_list is None:
-                return parameters
+                return []
+            return [
+                text(child) or ""
+                for child in parameter_list.named_children
+                if child.type in {"parameter_declaration", "optional_parameter_declaration"}
+            ]
 
-            for child in parameter_list.named_children:
-                if child.type == "parameter_declaration":
-                    parameters.append(get_text(child))
+        def qualified_name(name: str, namespace: str | None,
+                           class_path: tuple[str, ...]) -> str:
+            if "::" in name:
+                return name.lstrip(":")
+            parts = ([namespace] if namespace else []) + list(class_path) + [name]
+            return "::".join(part for part in parts if part)
 
-            return parameters
+        def add_class(node: Node, namespace: str | None,
+                      class_path: tuple[str, ...]) -> None:
+            name_node = node.child_by_field_name("name")
+            class_name = text(name_node)
+            if not class_name:
+                return
 
-        # --------------------------------------------------
-        # Helper: Extract function return type
-        # --------------------------------------------------
-        def get_return_type(node):
-            type_node = node.child_by_field_name("type")
+            kind = "class" if node.type == "class_specifier" else "struct"
+            bases: list[str] = []
+            base_clause = next(
+                (child for child in node.named_children
+                 if child.type == "base_class_clause"),
+                None,
+            )
+            if base_clause is not None:
+                for child in base_clause.named_children:
+                    if child.type in {
+                        "type_identifier", "qualified_identifier",
+                        "template_type",
+                    }:
+                        bases.append(text(child) or "")
 
-            if type_node:
-                return get_text(type_node)
+            symbols.append(Symbol(
+                name=class_name,
+                kind=kind,
+                language="cpp",
+                file_path=file_path,
+                qualified_name=qualified_name(class_name, namespace, class_path),
+                namespace=namespace,
+                parent_class=class_path[-1] if class_path else None,
+                base_classes=bases,
+                start_line=node.start_point.row + 1,
+                end_line=node.end_point.row + 1,
+                is_definition=True,
+            ))
 
-            return None
+            next_path = class_path + (class_name,)
+            body = node.child_by_field_name("body")
+            if body is None:
+                return
 
-        # --------------------------------------------------
-        # Main recursive traversal
-        # --------------------------------------------------
-        def traverse(node, namespace=None, parent_class=None):
+            # C++ defaults: class members are private; struct members are public.
+            current_access = "private" if kind == "class" else "public"
+            for child in body.named_children:
+                if child.type == "access_specifier":
+                    current_access = (text(child) or "").replace(":", "").strip()
+                    continue
+                visit(child, namespace, next_path, current_access)
 
-            current_namespace = namespace
-            current_class = parent_class
+        def add_declaration(node: Node, namespace: str | None,
+                            class_path: tuple[str, ...],
+                            access: str | None) -> None:
+            declarator = node.child_by_field_name("declarator")
+            if declarator is None:
+                return
 
-            # ----------------------------------------------
-            # Namespace extraction
-            # ----------------------------------------------
+            function_node = find_function_declarator(declarator)
+            if function_node is not None:
+                name_node = function_node.child_by_field_name("declarator")
+                raw_name = declarator_name(name_node)
+                if not raw_name:
+                    return
+
+                parts = raw_name.lstrip(":").split("::")
+                name = parts[-1]
+                owner = parts[-2] if len(parts) > 1 else (
+                    class_path[-1] if class_path else None
+                )
+                if name.startswith("~"):
+                    kind = "destructor"
+                elif owner and name == owner:
+                    kind = "constructor"
+                else:
+                    kind = "method" if owner else "function"
+
+                symbols.append(Symbol(
+                    name=name,
+                    kind=kind,
+                    language="cpp",
+                    file_path=file_path,
+                    qualified_name=qualified_name(raw_name, namespace, ()),
+                    namespace=namespace,
+                    parent_class=owner,
+                    return_type=text(node.child_by_field_name("type")),
+                    parameters=function_parameters(function_node),
+                    access=access,
+                    start_line=node.start_point.row + 1,
+                    end_line=node.end_point.row + 1,
+                    is_definition=node.type == "function_definition",
+                ))
+                return
+
+            # A field_declaration without a function_declarator is a data member.
+            if node.type != "field_declaration" or not class_path:
+                return
+
+            # Handle the common single-declarator form, including pointers,
+            # references, arrays and initialized fields.
+            field_name = declarator_name(declarator)
+            if not field_name:
+                return
+
+            symbols.append(Symbol(
+                name=field_name,
+                kind="field",
+                language="cpp",
+                file_path=file_path,
+                qualified_name=qualified_name(field_name, namespace, class_path),
+                namespace=namespace,
+                parent_class=class_path[-1],
+                data_type=text(node.child_by_field_name("type")),
+                access=access,
+                start_line=node.start_point.row + 1,
+                end_line=node.end_point.row + 1,
+                is_definition=True,
+            ))
+
+        def visit(node: Node, namespace: str | None = None,
+                  class_path: tuple[str, ...] = (),
+                  access: str | None = None) -> None:
             if node.type == "namespace_definition":
-
-                name_node = node.child_by_field_name("name")
-
-                if name_node:
-                    name = get_text(name_node)
-
-                    current_namespace = (
-                        f"{namespace}::{name}"
-                        if namespace
-                        else name
-                    )
-
-            # ----------------------------------------------
-            # Class and struct extraction
-            # ----------------------------------------------
-            if node.type in {
-                "class_specifier",
-                "struct_specifier",
-            }:
-
-                name_node = node.child_by_field_name("name")
-
-                if name_node:
-
-                    class_name = get_text(name_node)
-                    base_classes = []
-
-                    base_clause = next(
-                        (
-                            child
-                            for child in node.named_children
-                            if child.type == "base_class_clause"
-                        ),
-                        None,
-                    )
-
-                    if base_clause:
-
-                        for child in base_clause.named_children:
-
-                            if child.type in {
-                                "type_identifier",
-                                "qualified_identifier",
-                            }:
-                                base_classes.append(get_text(child))
-
-                    symbols.append(
-                        Symbol(
-                            name=class_name,
-                            kind=(
-                                "class"
-                                if node.type == "class_specifier"
-                                else "struct"
-                            ),
-                            language="cpp",
-                            file_path=file_path,
-                            namespace=current_namespace,
-                            base_classes=base_classes,
-                            start_line=node.start_point.row + 1,
-                            end_line=node.end_point.row + 1,
-                            is_definition=True,
-                        )
-                    )
-
-                    current_class = class_name
-
-            # ----------------------------------------------
-            # Function declarations and definitions
-            # ----------------------------------------------
-            if node.type in {
-                "function_definition",
-                "declaration",
-                "field_declaration",
-            }:
-
-                declarator = node.child_by_field_name("declarator")
-
-                function_declarator = find_function_declarator(
-                    declarator
+                name = text(node.child_by_field_name("name"))
+                current_namespace = (
+                    f"{namespace}::{name}" if namespace and name
+                    else name or namespace
                 )
+                body = node.child_by_field_name("body")
+                if body is not None:
+                    for child in body.named_children:
+                        visit(child, current_namespace, class_path, access)
+                return
 
-                if function_declarator:
+            if node.type in {"class_specifier", "struct_specifier"}:
+                add_class(node, namespace, class_path)
+                return
 
-                    name_node = function_declarator.child_by_field_name(
-                        "declarator"
-                    )
+            if node.type in {"function_definition", "declaration", "field_declaration"}:
+                add_declaration(node, namespace, class_path, access)
 
-                    name = get_function_name(name_node)
-
-                    parameters = get_parameters(function_declarator)
-                    return_type = get_return_type(node)
-
-                    if name:
-
-                        parts = name.split("::")
-
-                        function_name = parts[-1]
-
-                        owner_class = (
-                            parts[-2]
-                            if len(parts) > 1
-                            else current_class
-                        )
-
-                        if function_name.startswith("~"):
-                            kind = "destructor"
-
-                        elif (
-                            owner_class
-                            and function_name == owner_class
-                        ):
-                            kind = "constructor"
-
-                        elif owner_class:
-                            kind = "method"
-
-                        else:
-                            kind = "function"
-
-                        symbols.append(
-                            Symbol(
-                                name=function_name,
-                                kind=kind,
-                                language="cpp",
-                                file_path=file_path,
-                                namespace=current_namespace,
-                                parent_class=owner_class,
-                                return_type=return_type,
-                                parameters=parameters,
-                                access=None,
-                                start_line=node.start_point.row + 1,
-                                end_line=node.end_point.row + 1,
-                                is_definition=(
-                                    node.type == "function_definition"
-                                ),
-                            )
-                        )
-
-            # ----------------------------------------------
-            # Traverse child nodes
-            # ----------------------------------------------
             for child in node.named_children:
-                traverse(
-                    child,
-                    current_namespace,
-                    current_class,
-                )
+                visit(child, namespace, class_path, access)
 
-        # Start traversal
-        traverse(root_node)
-
+        visit(root_node)
         return symbols
