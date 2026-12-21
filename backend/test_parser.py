@@ -7,13 +7,18 @@ namespace Engine {
 class Renderer {
 public:
     Renderer();
-
     void Render(const Camera& camera, float deltaTime);
 
-    bool Initialize(int width, int height);
+protected:
+    float m_opacity;
 
 private:
     int m_width;
+};
+
+struct Vertex {
+    float x;
+    float y;
 };
 
 }
@@ -23,11 +28,7 @@ private:
 def main():
     parser = CppParser()
     syntax_tree = parser.parse_source(SOURCE)
-
-    symbols = parser.extract_symbols(
-        syntax_tree,
-        "test.cpp",
-    )
+    symbols = parser.extract_symbols(syntax_tree, "test.cpp")
 
     for symbol in symbols:
         print(symbol.model_dump())
