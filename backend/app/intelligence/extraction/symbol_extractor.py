@@ -144,7 +144,10 @@ class SymbolExtractor:
                     kind=kind,
                     language="cpp",
                     file_path=file_path,
-                    qualified_name=qualified_name(raw_name, namespace, ()),
+                    qualified_name=qualified_name(
+                        raw_name, namespace,
+                        class_path if "::" not in raw_name else (),
+                    ),
                     namespace=namespace,
                     parent_class=owner,
                     return_type=text(node.child_by_field_name("type")),
