@@ -172,7 +172,13 @@ class CppRelationshipExtractor:
                 raw_name = self._node_text(function_node).strip()
                 simple_name = raw_name.split("::")[-1].split(".")[-1].split("->")[-1]
                 if caller and simple_name:
+                    # First try the fully qualified expression. For member
+                    # expressions (obj->method / obj.method), fall back to
+                    # the terminal name; resolve_symbol still rejects
+                    # ambiguous matches instead of guessing.
                     target = resolve_symbol(raw_name, self.CALLABLE_KINDS)
+                    if target is None and simple_name != raw_name:
+                        target = resolve_symbol(simple_name, self.CALLABLE_KINDS)
                     target_id = (
                         target.symbol_id if target else
                         self._stable_id("unresolved", f"cpp-call:{raw_name}")
